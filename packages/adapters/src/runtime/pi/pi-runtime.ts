@@ -28,6 +28,7 @@ import { deliverFinishedShells } from "../../computers/sandbox/shell-command-str
 import { withAutomatedLabels } from "../../messaging/automated-messages.js";
 import { automated } from "../../messaging/automated-messages.prompt.js";
 import { withCloudflareAuth } from "../../models/endpoints/cloudflare-ai-gateway.js";
+import { withTurnMedia } from "../../models/endpoints/turn-media.js";
 import {
   CUT_REPLY_CONTINUATION_PROMPT,
   cutReplyAtLimitPrompt,
@@ -47,6 +48,7 @@ import {
   unresolvedTurnCheckpointCalls,
   withoutSavedToolEvidence,
 } from "../../runs/turn/turn-checkpoint.js";
+import { imagePartCount, normalizedImageLimit } from "../context/context-pruning.js";
 import { ContextBudgetError } from "../context/context-selection.js";
 import { neutralizeSpeakerLabels } from "../context/history-speakers.js";
 import type { RuntimeContextDecision } from "../context/runtime-context.js";
@@ -56,6 +58,7 @@ import { attachRejectedRequests, rejectedRequestsOf } from "../provider-request-
 import { fallbackSystemPrompt } from "../runtime.prompt.js";
 import { withoutThinkingFrom } from "../thinking-signatures.js";
 import { withModelServerCheck } from "./models/pi-model-server-check.js";
+import { turnVideo } from "./models/pi-turn-video.js";
 import { estimatePiImageTokens } from "./pi-image-context.js";
 import {
   buildTurnCheckpoint,
@@ -88,6 +91,7 @@ import {
   toPiImages,
   withoutSteeringMessages,
 } from "./pi-runtime-history.js";
+import { effectiveContextWindow } from "./pi-runtime-limits.js";
 import type { RuntimeModelTarget } from "./pi-runtime-models.js";
 import {
   cardOutputCeiling,
@@ -237,6 +241,7 @@ export class PiAgentRuntime implements AgentRuntime {
     signal.addEventListener("abort", stopThinking, { once: true });
 
     const work = withPiTelemetry(request, async (span) => {
+      let video: ReturnType<typeof turnVideo>;
       let trackedBudget: ToolCallBudget | undefined;
       let yielded = false;
       let handBackFailed = false;
@@ -412,6 +417,33 @@ export class PiAgentRuntime implements AgentRuntime {
             ? `${prompt}\n\nAdditional user context:\n${initialSteering.map(text).join("\n")}`
             : prompt;
         const initialPrompt = promptWithSteering((item) => item.text);
+        const userPrompt = promptWithSteering(
+          (item) =>
+            item.origin === "user"
+              ? steeringText(item)
+              : midTaskMessageFromPrompt(steeringText(item), item.origin),
+          request.promptSpeaker
+            ? speakerText(request.promptSpeaker, request.prompt)
+            : request.prompt,
+        );
+        if (
+          !restored &&
+          request.loadTurnMedia &&
+          request.allowHostedVideo &&
+          model.api === "openai-responses"
+        ) {
+          video = turnVideo(request.model, model.baseUrl, signal, this.modelFetch);
+        }
+        const media =
+          !restored && request.loadTurnMedia
+            ? withTurnMedia(
+                request.loadTurnMedia,
+                userPrompt,
+                model,
+                request.model.billing,
+                video?.upload,
+              )
+            : undefined;
         const systemPrompt =
           restored?.systemPrompt ??
           (request.instructions ||
@@ -462,9 +494,15 @@ export class PiAgentRuntime implements AgentRuntime {
           ctx: Context,
           target: RuntimeModelTarget,
           outputTokens?: number,
+          transportTokens = 0,
         ) => {
           try {
-            const prepared = contextPolicy.prepareContext(ctx, target.model, outputTokens);
+            const prepared = contextPolicy.prepareContext(
+              ctx,
+              target.model,
+              outputTokens,
+              transportTokens,
+            );
             // The checkpoint keeps what the policy chose; the opening turn is added to each call.
             sentContext = { context: prepared, sourceLength: ctx.messages.length };
             return withLeadingUser(prepared);
@@ -536,40 +574,75 @@ export class PiAgentRuntime implements AgentRuntime {
                 withCloudflareAuth(target.config, options),
                 target.config.maxTokens,
                 () => target.credentials?.accessToken ?? target.apiKey,
-                (preparedOptions) => {
+                (preparedOptions, watchdog) => {
                   preparedOptions.signal?.throwIfAborted();
-                  return observedPiStream(
-                    target.models,
-                    target.model,
-                    prepareContext(ctx, target, preparedOptions.maxTokens),
-                    preparedOptions,
-                    (event) => queue.push(event),
-                    target.config.callObserver ?? this.modelCallObserver,
-                    {
-                      operationKind: request.usageOperationKind ?? "answer",
-                      userId: context?.userId,
-                      runId: request.runId,
-                      billing: target.config.billing,
-                    },
-                    {
-                      ...usageHooks,
-                      onProviderError: (message) => providerFailures.set(message.content, accepted),
-                      onRejectedRequest: (rejection, model) => {
-                        accepted = !rejection;
-                        if (rejection) {
-                          if (rejectedRequests.push(rejection) > MAX_REJECTED_REQUESTS)
-                            rejectedRequests.shift();
-                          return;
-                        }
-                        // That model recovered; another model's rejection still explains a failure.
-                        for (let index = rejectedRequests.length - 1; index >= 0; index -= 1) {
-                          const entry = rejectedRequests[index];
-                          if (entry?.provider === model.provider && entry.model === model.id)
-                            rejectedRequests.splice(index, 1);
-                        }
-                      },
-                    },
+                  const useMedia =
+                    media &&
+                    sameModelTarget(target.config, request.model) &&
+                    target.config.baseUrl === request.model.baseUrl &&
+                    mode === "main";
+                  const window = effectiveContextWindow(
+                    target.config.contextWindow ?? target.model.contextWindow,
+                    request.contextBudgetTokens,
                   );
+                  let reserve = useMedia ? Math.min(65536, Math.floor(window / 3)) : 0;
+                  let prepared: Context;
+                  try {
+                    prepared = prepareContext(ctx, target, preparedOptions.maxTokens, reserve);
+                  } catch (error) {
+                    if (!reserve || !(error instanceof ContextBudgetError)) throw error;
+                    // A file-only turn is preferable to losing the user's entire prompt.
+                    reserve = 0;
+                    prepared = prepareContext(ctx, target, preparedOptions.maxTokens);
+                  }
+                  const start = (streamOptions: typeof preparedOptions) =>
+                    observedPiStream(
+                      target.models,
+                      target.model,
+                      prepared,
+                      streamOptions,
+                      (event) => queue.push(event),
+                      target.config.callObserver ?? this.modelCallObserver,
+                      {
+                        operationKind: request.usageOperationKind ?? "answer",
+                        userId: context?.userId,
+                        runId: request.runId,
+                        billing: target.config.billing,
+                      },
+                      {
+                        ...usageHooks,
+                        onProviderError: (message) =>
+                          providerFailures.set(message.content, accepted),
+                        onRejectedRequest: (rejection, model) => {
+                          accepted = !rejection;
+                          if (rejection) {
+                            if (rejectedRequests.push(rejection) > MAX_REJECTED_REQUESTS)
+                              rejectedRequests.shift();
+                            return;
+                          }
+                          // That model recovered; another model's rejection still explains a failure.
+                          for (let index = rejectedRequests.length - 1; index >= 0; index -= 1) {
+                            const entry = rejectedRequests[index];
+                            if (entry?.provider === model.provider && entry.model === model.id)
+                              rejectedRequests.splice(index, 1);
+                          }
+                        },
+                      },
+                    );
+                  if (!media || !reserve) return start(preparedOptions);
+                  const limit = normalizedImageLimit(target.config.maxImagesPerPrompt);
+                  const slots =
+                    limit === undefined
+                      ? Infinity
+                      : Math.max(
+                          0,
+                          limit -
+                            prepared.messages.reduce(
+                              (sum, message) => sum + imagePartCount(message),
+                              0,
+                            ),
+                        );
+                  return media(preparedOptions, start, watchdog, reserve, slots);
                 },
                 target.config.cacheCapabilities?.retentionMode,
               ),
@@ -1344,18 +1417,7 @@ export class PiAgentRuntime implements AgentRuntime {
             }
           } else {
             // Only the person's messages go under their label; anyone else's is framed by origin.
-            await agent.prompt(
-              promptWithSteering(
-                (item) =>
-                  item.origin === "user"
-                    ? steeringText(item)
-                    : midTaskMessageFromPrompt(steeringText(item), item.origin),
-                request.promptSpeaker
-                  ? speakerText(request.promptSpeaker, request.prompt)
-                  : request.prompt,
-              ),
-              images?.length ? images : undefined,
-            );
+            await agent.prompt(userPrompt, images?.length ? images : undefined);
           }
         } finally {
           try {
@@ -1535,6 +1597,7 @@ export class PiAgentRuntime implements AgentRuntime {
                 : attachRejectedRequests(new Error(message), rejectedRequestsOf(error) ?? []),
         );
       } finally {
+        await video?.dispose();
         stopThinking();
         signal.removeEventListener("abort", stopThinking);
         queue.close();
