@@ -141,7 +141,9 @@ const jpegEnd = Buffer.from([0xff, 0xd9]);
 function frames(bytes: Buffer, start: number, sample: ReturnType<typeof sampling>) {
   const result = [];
   let offset = 0;
-  for (let i = 0; i < sample.count; i++) {
+  // Container duration may include padding beyond the last video frame. FFmpeg
+  // limits the frame count but does not guarantee that many complete JPEGs.
+  for (let i = 0; i < sample.count && offset < bytes.length; i++) {
     const end = bytes.indexOf(jpegEnd, offset);
     check(end > offset && bytes[offset] === 0xff && bytes[offset + 1] === 0xd8);
     result.push({
@@ -150,6 +152,7 @@ function frames(bytes: Buffer, start: number, sample: ReturnType<typeof sampling
     });
     offset = end + 2;
   }
+  check(result.length > 0 && offset === bytes.length);
   return result;
 }
 
