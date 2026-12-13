@@ -62,6 +62,8 @@ export { type CommandResult, commandEnvironment, runHostCommand, type UpdaterCom
 import type { UpdaterConfig } from "./updater-logic.js";
 import {
   missingSecretAssignments,
+  PERSONAL_APP,
+  PERSONAL_REPO,
   readTagState,
   resolveUpdaterConfig,
   scheduledImageEnvironment,
@@ -247,16 +249,21 @@ export function createUpdaterApp(
     waitForActiveRun: async () => {
       await activeRun;
     },
-    // In-process entry point: scheduled work cannot weaken its safeguards or choose a fork.
+    // Only the operator-selected image can choose the pinned release source.
     applyScheduledUpdate: () =>
       withRunLock(async () => {
         if (config.autoUpdateDisabledReason)
           throw new UpdateRefused(config.autoUpdateDisabledReason);
-        if (config.image !== OFFICIAL_SERVER_IMAGE) {
+        if (config.image !== OFFICIAL_SERVER_IMAGE && config.image !== PERSONAL_APP) {
           throw new UpdateRefused("Scheduled updates require the official stable release image.");
         }
         return apply(
-          { repoUrl: OFFICIAL_REPO_URL, branch: "main", official: true, channel: "stable" },
+          {
+            repoUrl: config.image === PERSONAL_APP ? PERSONAL_REPO : OFFICIAL_REPO_URL,
+            branch: "main",
+            official: true,
+            channel: "stable",
+          },
           true,
         );
       }),
@@ -275,6 +282,15 @@ export function createUpdaterApp(
     const source = (input ?? {}) as { repoUrl?: unknown; branch?: unknown; channel?: unknown };
     const result = validateUpdateRequest(source);
     if ("error" in result) throw new UpdateRefused(result.error);
+    if (config.image === PERSONAL_APP) {
+      if (result.request.repoUrl !== PERSONAL_REPO || result.request.channel !== "stable") {
+        throw new UpdateRefused(
+          "This deployment accepts only the personal stable release channel.",
+        );
+      }
+      // Use the image-pull path, never a host-side build or branch head.
+      return { ...result.request, official: true };
+    }
     return result.request;
   }
 
@@ -406,7 +422,14 @@ export function createUpdaterApp(
     if (!listed.ok) {
       throw new UpdateRefused(`Could not read releases from ${repoUrl}: ${listed.output}`);
     }
-    const releases = parseLsRemoteReleases(listed.stdout);
+    const tags = parseLsRemoteReleases(listed.stdout);
+    // Ignore upstream tags, prereleases and candidate refs accidentally copied into the fork.
+    const releases =
+      repoUrl === PERSONAL_REPO
+        ? tags
+            .filter(({ tag }) => /^personal-v\d+\.\d+\.\d+$/.test(tag))
+            .map(({ tag, commit }) => ({ tag: tag.slice("personal-".length), commit }))
+        : tags;
     const release = selectLatestRelease(releases);
     if (release === null) {
       throw new UpdateRefused(
@@ -453,7 +476,10 @@ export function createUpdaterApp(
   async function apply(request: UpdateRequest, scheduled = false) {
     const decision = chooseUpdateStrategy(request);
     const envContents = await readEnvFile();
-    const imageEnvironment = scheduled ? scheduledImageEnvironment(config, envContents) : undefined;
+    const imageEnvironment =
+      scheduled || config.image === PERSONAL_APP
+        ? scheduledImageEnvironment(config, envContents)
+        : undefined;
     const tags = readTagState(envContents);
     const checkout = await readCheckout();
     let recoveryAllowed = true;

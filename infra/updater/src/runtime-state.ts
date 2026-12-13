@@ -16,6 +16,7 @@ import {
   COMPUTER_IMAGE_ENV,
   OFFICIAL_COMPUTER_IMAGE,
   readEnvAssignment,
+  scheduledComputerImage,
   UpdateRefused,
 } from "./updater-logic.js";
 
@@ -370,7 +371,7 @@ export async function readScheduledComputer(
 ): Promise<ComputerState | undefined> {
   if (!config.updateServices.includes("computer")) return undefined;
   const image = readEnvAssignment(env, COMPUTER_IMAGE_ENV) || OFFICIAL_COMPUTER_IMAGE;
-  if (image !== OFFICIAL_COMPUTER_IMAGE)
+  if (image !== scheduledComputerImage(config.image))
     throw new UpdateRefused(
       "Scheduled computer updates require the official computer image; manual controls remain available.",
     );

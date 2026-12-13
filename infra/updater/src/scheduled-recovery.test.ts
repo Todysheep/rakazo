@@ -22,13 +22,25 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true })));
 });
 
-async function fixture(env: string, commit: string, computers = false) {
+async function fixture(env: string, commit: string, computers = false, personal = false) {
+  const appImage = personal ? "ghcr.io/todysheep/rakazo/app" : "ghcr.io/elie222/rakazo/app";
+  const computerImage = personal
+    ? "ghcr.io/todysheep/rakazo/computer"
+    : "ghcr.io/elie222/rakazo/computer";
   const dir = await mkdtemp(path.join(os.tmpdir(), "scheduled-recovery-"));
   directories.push(dir);
   const envFile = path.join(dir, ".env");
   await writeFile(envFile, env);
   const config = resolveUpdaterConfig({
     RAKAZO_DEPLOY_DIR: dir,
+    ...(personal
+      ? {
+          RAKAZO_IMAGE: appImage,
+          RAKAZO_COMPUTER_IMAGE: computerImage,
+          RAKAZO_UPDATE_SERVICES: "supervisor,computer",
+          RAKAZO_AUTO_UPDATE_INTERVAL_HOURS: "6",
+        }
+      : {}),
     RAKAZO_UPDATER_TOKEN: token,
     COMPOSE_PROJECT_NAME: "cache-test",
   });
@@ -73,6 +85,12 @@ async function fixture(env: string, commit: string, computers = false) {
     calls.push({ args, env: options.env ?? {} });
     const ok = (stdout = "") => ({ ok: true, exitCode: 0, stdout, output: stdout });
     const failed = (output: string) => ({ ok: false, exitCode: 1, stdout: "", output });
+    if (command === "git" && personal) {
+      expect(args.at(-1)).toBe("https://github.com/Todysheep/rakazo");
+      return ok(
+        `${older}\trefs/tags/personal-v1.0.1\n${newer}\trefs/tags/personal-v1.0.2\n${older}\trefs/tags/v99.0.0\n${older}\trefs/tags/personal-v2.0.0-rc1\n`,
+      );
+    }
     if (command === "git") return ok(`${older}\trefs/tags/v1.0.0\n${newer}\trefs/tags/v1.1.0\n`);
     if (args[0] === "ps") {
       if (args.at(-1) === '{{.Label "com.docker.compose.project"}}\t{{.Label "rakazo.managed"}}')
@@ -198,6 +216,17 @@ async function fixture(env: string, commit: string, computers = false) {
 }
 
 describe("scheduled release state and recovery", () => {
+  it("only follows promoted personal releases and refuses mixed image repositories", async () => {
+    const pins = `RAKAZO_IMAGE=ghcr.io/todysheep/rakazo/app\nRAKAZO_COMPUTER_IMAGE=ghcr.io/todysheep/rakazo/computer\nRAKAZO_IMAGE_TAG=sha-${older}\nRAKAZO_COMPUTER_IMAGE_TAG=sha-${older}\n`;
+    const subject = await fixture(pins, older, true, true);
+    expect((await subject.app.applyScheduledUpdate()).ok).toBe(true);
+    expect(subject.state.versions.api).toBe(newer);
+    expect(subject.state.computer).toBe(`ghcr.io/todysheep/rakazo/computer:sha-${newer}`);
+    const count = subject.calls.length;
+    await subject.setEnv(pins.replace("todysheep/rakazo/computer", "elie222/rakazo/computer"));
+    await expect(subject.app.applyScheduledUpdate()).rejects.toThrow("image repositories");
+    expect(subject.calls).toHaveLength(count);
+  });
   it.each(["RAKAZO_IMAGE", "RAKAZO_COMPUTER_IMAGE"])(
     "refuses a live %s mirror edit before any command",
     async (key) => {

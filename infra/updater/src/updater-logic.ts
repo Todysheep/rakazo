@@ -17,6 +17,13 @@ import { resolveUpdaterToken } from "@rakazo/core/node/secrets-guard";
 export const APPLICATION_IMAGE_ENV = "RAKAZO_IMAGE";
 export const COMPUTER_IMAGE_ENV = "RAKAZO_COMPUTER_IMAGE";
 export const OFFICIAL_COMPUTER_IMAGE = `ghcr.io/${PUBLISHED_IMAGE_REPO}/computer`;
+// This fork has exactly one additional trusted release source. Never infer a
+// Git repository from arbitrary image names, user input, or a checkout remote.
+export const PERSONAL_APP = "ghcr.io/todysheep/rakazo/app";
+export const PERSONAL_REPO = "https://github.com/Todysheep/rakazo";
+export function scheduledComputerImage(image: string) {
+  return image === PERSONAL_APP ? "ghcr.io/todysheep/rakazo/computer" : OFFICIAL_COMPUTER_IMAGE;
+}
 export const DEFAULT_UPDATER_PORT = 7092;
 export const DEFAULT_COMPOSE_FILE = "infra/compose/docker-compose.prod.yml";
 /** Compose's own convention for a multi-file list, matching COMPOSE_FILE. */
@@ -109,9 +116,9 @@ export function resolveUpdaterConfig(env: NodeJS.ProcessEnv): UpdaterConfig {
   }
   const mirroredComputer =
     updateServices.includes("computer") &&
-    (env[COMPUTER_IMAGE_ENV]?.trim() || OFFICIAL_COMPUTER_IMAGE) !== OFFICIAL_COMPUTER_IMAGE;
+    (env[COMPUTER_IMAGE_ENV]?.trim() || OFFICIAL_COMPUTER_IMAGE) !== scheduledComputerImage(image);
   const autoUpdateDisabledReason =
-    hours > 0 && (image !== OFFICIAL_SERVER_IMAGE || mirroredComputer)
+    hours > 0 && ((image !== OFFICIAL_SERVER_IMAGE && image !== PERSONAL_APP) || mirroredComputer)
       ? "Scheduled updates require the official stable release images for the app and managed computer. Scheduling is disabled; manual controls remain available."
       : null;
   return {
@@ -205,9 +212,9 @@ export function scheduledImageEnvironment(
   const computer = readEnvAssignment(env, COMPUTER_IMAGE_ENV) || OFFICIAL_COMPUTER_IMAGE;
   const managedComputer = config.updateServices.includes("computer");
   if (
-    config.image !== OFFICIAL_SERVER_IMAGE ||
-    image !== OFFICIAL_SERVER_IMAGE ||
-    (managedComputer && computer !== OFFICIAL_COMPUTER_IMAGE)
+    (config.image !== OFFICIAL_SERVER_IMAGE && config.image !== PERSONAL_APP) ||
+    image !== config.image ||
+    (managedComputer && computer !== scheduledComputerImage(config.image))
   )
     throw new UpdateRefused(
       "Scheduled updates require official stable image repositories in the deployment environment. Review image configuration and restart the updater after changes.",
