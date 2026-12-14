@@ -86,6 +86,24 @@ describe("read_file media authority", () => {
     expect(await f.read(id)).toHaveProperty("error");
     expect(f.getBounded).not.toHaveBeenCalled();
   });
+  it.each(["this_chat", "my_chats"] as const)(
+    "keeps original media grants scoped to the current chat when searching %s",
+    async (scope) => {
+      const f = fixture();
+      const page = await memoryTools.search_history!(f.ctx, {
+        name: "search_history",
+        args: { kinds: ["user_messages"], scope },
+        finish: async (result: unknown) => result,
+      } as unknown as ToolCall);
+      expect(page).toHaveProperty("messages.0.attachments.0.artifactId", "a1");
+      if (scope === "this_chat") {
+        expect(await f.read(id)).toMatchObject({ duration_seconds: 1 });
+      } else {
+        expect(await f.read(id)).toHaveProperty("error");
+        expect(f.getBounded).not.toHaveBeenCalled();
+      }
+    },
+  );
   it("rejects deleted, substituted, oversized or truncated originals", async () => {
     const f = fixture();
     await f.history();

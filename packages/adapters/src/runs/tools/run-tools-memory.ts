@@ -97,14 +97,18 @@ async function readHistoryTool(ctx: RunContext, call: ToolCall) {
     ...(run.trigger === "routine" ? { ownerOnly: run.userId } : {}),
   };
   const given = withoutBlankFields(args);
+  let grantOriginals: boolean;
   let response: Awaited<ReturnType<typeof searchHistory | typeof readHistory>>;
   if (name === "search_history") {
     const parsed = HistorySearchInputSchema.safeParse(given);
     if (!parsed.success) return call.finish({ error: argsError(parsed.error) });
+    grantOriginals = (parsed.data.scope ?? "this_chat") === "this_chat";
     response = await searchHistory(deps.prisma, scope, parsed.data);
   } else {
     const parsed = HistoryReadInputSchema.safeParse(given);
     if (!parsed.success) return call.finish({ error: argsError(parsed.error) });
+    grantOriginals =
+      (parsed.data.threadId ?? scope.threadId) === scope.threadId && !parsed.data.linkedRunId;
     response = await readHistory(deps.prisma, scope, parsed.data);
   }
   const redacted = redactConnectorPayload(response, ctx.secrets);
@@ -128,7 +132,7 @@ async function readHistoryTool(ctx: RunContext, call: ToolCall) {
   );
   ctx.computer.copyEarlierFiles(files);
   // Never promote cross-chat hits or linked-run artifacts into original-file grants.
-  if (!crossChat && !args.linkedRunId) {
+  if (grantOriginals) {
     for (const file of files) {
       if (/^(audio|video)\//.test(file.mimeType)) {
         ctx.computer.historicalMedia ??= new Map();
